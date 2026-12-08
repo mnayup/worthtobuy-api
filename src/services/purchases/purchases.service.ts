@@ -2,6 +2,8 @@ import { Injectable, BadRequestException } from '@nestjs/common';
 import { PrismaService } from '../../config/prisma/prisma.service';
 import { RefundService } from '../shared/refund.service';
 import { StockService } from '../shared/stock.service';
+import { FeeService } from '../shared/fee.service';
+import { InvoiceCalcService } from '../shared/invoice-calc.service';
 import { sequence } from '../../common/utils/http.utils';
 import {
   handlePurchasedTransitionHelper,
@@ -26,6 +28,8 @@ export class PurchasesService {
     private prisma: PrismaService,
     private refundService: RefundService,
     private stockService: StockService,
+    private feeService: FeeService,
+    private invoiceCalcService: InvoiceCalcService,
   ) {}
 
   async findAll(query: any) {
@@ -589,7 +593,9 @@ export class PurchasesService {
         current.purchase_number,
         body,
         userId,
-        this.stockService
+        this.stockService,
+        this.feeService,
+        this.invoiceCalcService,
       );
       return this.findOne(targetId || current.id);
     }

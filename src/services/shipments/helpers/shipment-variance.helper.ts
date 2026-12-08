@@ -35,11 +35,8 @@ export async function processShippingCostVariance({
     0,
     Number(current.order?.customer_shipping || 0) - prevPositiveDiff
   );
-  const estimated = Number(
-    current.shipping_cost !== undefined && current.shipping_cost !== null
-      ? current.shipping_cost
-      : baseCustomerShipping
-  );
+  const shipmentEst = Number(current.shipping_cost || 0);
+  const estimated = shipmentEst > 0 ? shipmentEst : baseCustomerShipping;
   const diff = actual - estimated;
   cleaned.shipping_cost_difference = diff;
 

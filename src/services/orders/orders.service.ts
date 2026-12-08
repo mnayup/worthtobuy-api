@@ -225,8 +225,9 @@ export class OrdersService {
       });
 
       const createdProductsMap = new Map<string, number>();
+      const savedItems: any[] = [];
       for (const item of body.items || []) {
-        await createOrderItemWithProduct(
+        const createdItem = await createOrderItemWithProduct(
           tx,
           item,
           order.id,
@@ -235,6 +236,31 @@ export class OrdersService {
           this.stockService,
           createdProductsMap
         );
+        savedItems.push(createdItem);
+      }
+
+      if (savedItems.length > 0) {
+        const resolvedAutoFee = isAuto
+          ? this.feeService.calculateItemsServiceFee(savedItems, rules).fee
+          : Number(resolvedServiceFee || 0);
+        const syncedTotals = calculateOrderTotals(
+          {
+            ...body,
+            service_fee: resolvedAutoFee,
+            additional_fee: computedAdditionalFee,
+          },
+          savedItems
+        );
+        await tx.order.update({
+          where: { id: order.id },
+          data: {
+            product_subtotal_foreign: syncedTotals.product_subtotal_foreign,
+            product_subtotal_idr: syncedTotals.product_subtotal_idr,
+            service_fee: syncedTotals.service_fee,
+            total_bill: syncedTotals.total_bill,
+            outstanding_amount: syncedTotals.outstanding_amount,
+          },
+        });
       }
 
       return tx.order.findUniqueOrThrow({
@@ -486,8 +512,9 @@ export class OrdersService {
         await tx.order_item.deleteMany({ where: { order_id: id } });
 
         const createdProductsMap = new Map<string, number>();
+        const savedUpdateItems: any[] = [];
         for (const item of body.items) {
-          await createOrderItemWithProduct(
+          const createdItem = await createOrderItemWithProduct(
             tx,
             isCancelling ? { ...item, fulfillment_status: 'UNAVAILABLE' } : item,
             id,
@@ -496,7 +523,28 @@ export class OrdersService {
             this.stockService,
             createdProductsMap
           );
+          savedUpdateItems.push(createdItem);
         }
+
+        const syncedFee = isAuto
+          ? this.feeService.calculateItemsServiceFee(savedUpdateItems, rules).fee
+          : Number(resolvedServiceFee || 0);
+        const syncedTotals = calculateOrderTotals(
+          {
+            ...current,
+            ...body,
+            service_fee: syncedFee,
+            customer_shipping: customerShipping,
+            customerShipping,
+            local_shipping: localShipping,
+            localShipping,
+            additional_fee: additionalFee,
+            additionalFee,
+            discount,
+          },
+          savedUpdateItems
+        );
+        Object.assign(updateData, syncedTotals);
 
         if (isCancelling) {
           const newlyCreatedItems = await tx.order_item.findMany({ where: { order_id: id } });
@@ -526,6 +574,38 @@ export class OrdersService {
           where: { order_id: id },
           data: { snapshot_amount: updated.total_bill },
         });
+      }
+
+      if (
+        body.customer_shipping !== undefined ||
+        body.customerShipping !== undefined
+      ) {
+        const unpackedShips = await tx.shipment.findMany({
+          where: {
+            actual_shipping_cost: null,
+            packed_at: null,
+            OR: [
+              { order_id: id },
+              { shipment_orders: { some: { order_id: id } } },
+            ],
+          },
+          include: {
+            order: { select: { id: true, customer_shipping: true } },
+            shipment_orders: { include: { order: { select: { id: true, customer_shipping: true } } } },
+          },
+        });
+        for (const sh of unpackedShips) {
+          const ordMap = new Map<number, number>();
+          if (sh.order) ordMap.set(sh.order.id, Number(sh.order.customer_shipping || 0));
+          for (const so of sh.shipment_orders || []) {
+            if (so.order) ordMap.set(so.order.id, Number(so.order.customer_shipping || 0));
+          }
+          const sumShipping = Array.from(ordMap.values()).reduce((s, v) => s + v, 0);
+          await tx.shipment.update({
+            where: { id: sh.id },
+            data: { shipping_cost: sumShipping },
+          });
+        }
       }
 
       return updated;

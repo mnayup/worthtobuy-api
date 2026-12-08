@@ -80,8 +80,8 @@ export class InvoiceCalcService {
     const [
       payments,
       pendingPayments,
-      settledOverpaymentRefunds,
-      paidManualRefundsList,
+      rejectedOverpaymentRefunds,
+      paidDeductibleRefundsList,
       unresolvedItemRefunds,
     ] = await Promise.all([
       this.prisma.payment.findMany({
@@ -104,16 +104,16 @@ export class InvoiceCalcService {
         where: {
           invoice_id,
           source: 'OVERPAYMENT',
-          // PAID counts only while active (deleting it re-opens the overpayment).
-          // REJECTED stays "settled" even if the record was deleted, so removing a rejected
-          // refund from the list never re-locks the invoice into REFUND_DUE.
-          OR: [{ deleted_at: null, status: 'PAID' }, { status: 'REJECTED' }],
+          // REJECTED stays settled even if deleted, so removing a rejected refund
+          // never re-locks the invoice into REFUND_DUE. PAID overpayment refunds
+          // are already deducted from paid_amount below.
+          status: 'REJECTED',
         },
       }),
       this.prisma.refund.findMany({
         where: {
           deleted_at: null,
-          source: 'MANUAL',
+          source: { in: ['MANUAL', 'OVERPAYMENT'] },
           status: 'PAID',
           OR: [{ invoice_id }, ...(orderIds.length ? [{ order_id: { in: orderIds } }] : [])],
         },
@@ -144,11 +144,11 @@ export class InvoiceCalcService {
     };
 
     const grossPaid = payments.reduce((sum, payment) => sum + Number(payment.amount), 0);
-    const paidManualRefundTotal = paidManualRefundsList.reduce(
+    const paidDeductibleRefundTotal = paidDeductibleRefundsList.reduce(
       (sum, refund) => sum + Number(refund.amount),
       0
     );
-    const paid_amount = Math.max(0, grossPaid - paidManualRefundTotal);
+    const paid_amount = Math.max(0, grossPaid - paidDeductibleRefundTotal);
     const deposit_amount = Number(invoice.deposit_amount || 0);
 
     const total_bill = invoice.orders.length > 0
@@ -177,11 +177,11 @@ export class InvoiceCalcService {
             select: { id: true },
           })
         : [];
-    const refundedOverpayment = settledOverpaymentRefunds.reduce(
+    const rejectedOverpayment = rejectedOverpaymentRefunds.reduce(
       (sum, refund) => sum + Number(refund.amount),
       0
     );
-    const overpayment_amount = Math.max(0, effectivePaid - total_bill - refundedOverpayment);
+    const overpayment_amount = Math.max(0, effectivePaid - total_bill - rejectedOverpayment);
 
     let status: 'ISSUED' | 'CUSTOMER_CHECKED' | 'PARTIAL' | 'PAID' | 'OVERPAID' | 'REFUND_DUE' = 'ISSUED';
     if (overpayment_amount > 0 || unresolvedItemRefunds > 0) status = 'REFUND_DUE';
@@ -219,13 +219,13 @@ export class InvoiceCalcService {
       else invoicePool += Number(payment.amount);
     }
 
-    // Deduct paid manual refunds from order direct allocations and invoicePool
-    for (const mRefund of paidManualRefundsList) {
-      let rem = Number(mRefund.amount || 0);
-      if (mRefund.order_id && directByOrder.has(mRefund.order_id)) {
-        const curDirect = directByOrder.get(mRefund.order_id) || 0;
+    // Deduct paid manual & overpayment refunds from order direct allocations and invoicePool
+    for (const dRefund of paidDeductibleRefundsList) {
+      let rem = Number(dRefund.amount || 0);
+      if (dRefund.order_id && directByOrder.has(dRefund.order_id)) {
+        const curDirect = directByOrder.get(dRefund.order_id) || 0;
         const deductDirect = Math.min(curDirect, rem);
-        directByOrder.set(mRefund.order_id, curDirect - deductDirect);
+        directByOrder.set(dRefund.order_id, curDirect - deductDirect);
         rem -= deductDirect;
       }
       if (rem > 0) {

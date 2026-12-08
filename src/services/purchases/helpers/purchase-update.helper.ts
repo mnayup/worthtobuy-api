@@ -1,6 +1,9 @@
 import { PrismaService } from '../../../config/prisma/prisma.service';
 import { RefundService } from '../../shared/refund.service';
 import { StockService } from '../../shared/stock.service';
+import { FeeService } from '../../shared/fee.service';
+import { InvoiceCalcService } from '../../shared/invoice-calc.service';
+import { calculateOrderTotals } from '../../orders/helpers/orders-calculation.helper';
 import {
   handlePurchasedTransitionHelper,
   handleUnavailableTransitionHelper,
@@ -63,7 +66,9 @@ export async function updateConsolidatedPurchaseHelper(
   purchaseNumber: string,
   body: any,
   userId?: number,
-  stockService?: StockService
+  stockService?: StockService,
+  feeService?: FeeService,
+  invoiceCalcService?: InvoiceCalcService,
 ) {
   const submittedItemIds = (body.items || [])
     .map((it: any) => Number(it.id || it.purchase_id))
@@ -324,6 +329,48 @@ export async function updateConsolidatedPurchaseHelper(
           ...(keptUntilData !== undefined ? { kept_until: keptUntilData } : {}),
         },
       });
+
+      // Recalculate order subtotal, service fee, total_bill, and invoice snapshot after quantity reduction
+      const freshOrd = await prisma.order.findUnique({
+        where: { id: order.id },
+        include: { items: true },
+      });
+      if (freshOrd) {
+        const isReseller = freshOrd.service_fee_mode === 'AUTO_RESELLER';
+        const isAuto =
+          freshOrd.service_fee_mode === 'AUTO' ||
+          freshOrd.service_fee_mode === 'AUTO_CUSTOMER' ||
+          isReseller;
+        let nextServiceFee = Number(freshOrd.service_fee || 0);
+        if (isAuto && feeService) {
+          const rules = await feeService.getFeeRules(isReseller ? 'RESELLER' : 'CUSTOMER');
+          nextServiceFee = feeService.calculateItemsServiceFee(freshOrd.items, rules).fee;
+        }
+        const recalculated = calculateOrderTotals(
+          {
+            ...freshOrd,
+            service_fee: nextServiceFee,
+          },
+          freshOrd.items
+        );
+        await prisma.order.update({
+          where: { id: freshOrd.id },
+          data: {
+            product_subtotal_foreign: recalculated.product_subtotal_foreign,
+            product_subtotal_idr: recalculated.product_subtotal_idr,
+            service_fee: recalculated.service_fee,
+            total_bill: recalculated.total_bill,
+            outstanding_amount: Math.max(0, recalculated.total_bill - Number(freshOrd.paid_amount || 0)),
+          },
+        });
+        await prisma.invoice_order.updateMany({
+          where: { order_id: freshOrd.id },
+          data: { snapshot_amount: recalculated.total_bill },
+        });
+        if (invoiceCalcService) {
+          await invoiceCalcService.refreshPaymentTarget({ order_id: freshOrd.id });
+        }
+      }
 
       await handlePurchasedTransitionHelper(
         prisma,
