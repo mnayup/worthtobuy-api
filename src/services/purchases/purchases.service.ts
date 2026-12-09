@@ -137,10 +137,10 @@ export class PurchasesService {
 
   async findOne(id: number) {
     const target = await this.prisma.purchase.findUniqueOrThrow({ where: { id } });
-    const where: any = target.purchase_number
-      ? { purchase_number: target.purchase_number }
-      : target.status === 'WAITING_PURCHASE' && target.period_id
-        ? { period_id: target.period_id, status: 'WAITING_PURCHASE' }
+    const where: any = target.period_id
+      ? { period_id: target.period_id }
+      : target.purchase_number
+        ? { purchase_number: target.purchase_number }
         : { id: target.id };
 
     const allRows = await this.prisma.purchase.findMany({
@@ -177,9 +177,9 @@ export class PurchasesService {
     });
     const map = new Map<string, string[]>();
     raw.forEach((r) => {
-      const key =
-        r.purchase_number ||
-        (r.period_id ? `EVENT_${r.period_id}_WAITING` : 'UNKNOWN');
+      const key = r.period_id
+        ? `EVENT_${r.period_id}`
+        : r.purchase_number || 'UNKNOWN';
       if (!map.has(key)) map.set(key, []);
       map.get(key)!.push(r.status);
     });
@@ -468,8 +468,15 @@ export class PurchasesService {
         });
       }
 
+      const existingEventPurchase = await this.prisma.purchase.findFirst({
+        where: { period_id: period.id },
+        orderBy: [{ batch_number: 'asc' }, { id: 'asc' }],
+      });
       const status = cleaned.status || 'WAITING_PURCHASE';
-      const purchaseNumber = cleaned.purchase_number || sequence('PUR');
+      const purchaseNumber =
+        cleaned.purchase_number ||
+        existingEventPurchase?.purchase_number ||
+        sequence('PUR');
       const brandName =
         cleaned.brand_name && cleaned.brand_name !== '-'
           ? cleaned.brand_name
@@ -622,10 +629,12 @@ export class PurchasesService {
       cleaned.notes = mergedNotes;
     }
 
-    // If updating a consolidated purchase batch (e.g. status transition to SORTING or updating sortingLines), update all rows sharing the same purchase_number
-    if (current.purchase_number && (body.status || Array.isArray(body.sortingLines))) {
+    // If updating a consolidated event purchase (e.g. status transition to SORTING or updating sortingLines), update all rows sharing the same event/purchase_number
+    if ((current.period_id || current.purchase_number) && (body.status || Array.isArray(body.sortingLines))) {
       await this.prisma.purchase.updateMany({
-        where: { purchase_number: current.purchase_number },
+        where: current.period_id
+          ? { period_id: current.period_id }
+          : { purchase_number: current.purchase_number },
         data: {
           ...(body.status ? { status: body.status } : {}),
           ...(body.shopper_id !== undefined ? { shopper_id: Number(body.shopper_id) || null } : {}),

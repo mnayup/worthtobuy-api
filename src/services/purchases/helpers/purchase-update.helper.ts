@@ -77,9 +77,15 @@ export async function updateConsolidatedPurchaseHelper(
     .map((it: any) => Number(it.order_item_id))
     .filter((id: number) => Boolean(id) && !isNaN(id));
 
+  const primaryRow = await prisma.purchase.findFirst({
+    where: { purchase_number: purchaseNumber },
+    select: { period_id: true },
+  });
+
   const rows = await prisma.purchase.findMany({
     where: {
       OR: [
+        ...(primaryRow?.period_id ? [{ period_id: primaryRow.period_id }] : []),
         { purchase_number: purchaseNumber },
         ...(submittedItemIds.length ? [{ id: { in: submittedItemIds } }] : []),
         ...(submittedOrderItemIds.length ? [{ order_item_id: { in: submittedOrderItemIds } }] : []),
@@ -385,9 +391,11 @@ export async function updateConsolidatedPurchaseHelper(
     // Case 3: Fully bought (Sorted), or still IDLE (Waiting For Purchase / Purchased after Sorting)
     const rowStatus = isBought
       ? 'PURCHASED'
-      : itInput?.status === 'SORTING' || hasBatchSorting || row.status === 'SORTING'
-        ? 'SORTING'
-        : 'WAITING_PURCHASE';
+      : !itInput && row.status === 'PURCHASED'
+        ? 'PURCHASED'
+        : itInput?.status === 'SORTING' || hasBatchSorting || row.status === 'SORTING'
+          ? 'SORTING'
+          : 'WAITING_PURCHASE';
     const rowActual = unitPrice * row.quantity;
     const est = Number(row.estimated_price);
 

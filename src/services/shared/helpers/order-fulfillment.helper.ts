@@ -69,22 +69,18 @@ export async function ensurePurchasesForOrderHelper(prisma: PrismaService, order
       : Number(item.target_price_idr || item.unit_price_foreign || 0);
     const estimated = unitCost * Number(item.quantity || 1);
 
-    // Grouping: If same event has an active WAITING_PURCHASE, consolidate into that same purchase number
+    // Grouping: Consolidate all purchases in the same event (period_id) into one purchase number (no batches)
     let purchaseNumber: string | null = null;
-    let batchNumber = 1;
+    const batchNumber = 1;
 
     if (order.period_id) {
-      const eventWaitingPurchase = await prisma.purchase.findFirst({
-        where: {
-          period_id: order.period_id,
-          status: 'WAITING_PURCHASE',
-        },
-        orderBy: { id: 'asc' },
+      const eventPurchase = await prisma.purchase.findFirst({
+        where: { period_id: order.period_id },
+        orderBy: [{ batch_number: 'asc' }, { id: 'asc' }],
       });
 
-      if (eventWaitingPurchase) {
-        purchaseNumber = eventWaitingPurchase.purchase_number;
-        batchNumber = eventWaitingPurchase.batch_number || 1;
+      if (eventPurchase) {
+        purchaseNumber = eventPurchase.purchase_number;
       }
     }
 
@@ -96,25 +92,11 @@ export async function ensurePurchasesForOrderHelper(prisma: PrismaService, order
 
       if (orderExisting) {
         purchaseNumber = orderExisting.purchase_number;
-        batchNumber = orderExisting.batch_number || 1;
-      }
-    }
-
-    if (!purchaseNumber && order.period_id) {
-      const latestEventPurchase = await prisma.purchase.findFirst({
-        where: { period_id: order.period_id },
-        orderBy: [{ batch_number: 'desc' }, { id: 'desc' }],
-      });
-      if (latestEventPurchase) {
-        batchNumber = (latestEventPurchase.batch_number || 1) + 1;
-        const baseNum = latestEventPurchase.purchase_number.replace(/-B\d+$/, '');
-        purchaseNumber = `${baseNum}-B${batchNumber}`;
       }
     }
 
     if (!purchaseNumber) {
       purchaseNumber = sequence('PUR');
-      batchNumber = 1;
     }
 
     await prisma.purchase.create({

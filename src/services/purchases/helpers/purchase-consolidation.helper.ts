@@ -211,8 +211,8 @@ export function formatConsolidatedPurchase(purchases: any[]): any {
     id: primary.id,
     purchase_number: primary.purchase_number,
     purchaseNumber: primary.purchase_number,
-    batch_number: primary.batch_number || 1,
-    batchNumber: primary.batch_number || 1,
+    batch_number: 1,
+    batchNumber: 1,
     purchase_date: primary.purchase_date,
     purchaseDate: primary.purchase_date,
     period_id: primary.period_id,
@@ -247,9 +247,9 @@ export function formatConsolidatedPurchase(purchases: any[]): any {
 export function groupPurchasesByNumber(purchases: any[]): any[] {
   const map = new Map<string, any[]>();
   for (const p of purchases) {
-    const key =
-      p.purchase_number ||
-      (p.period_id ? `EVENT_${p.period_id}_WAITING` : String(p.id));
+    const key = p.period_id
+      ? `EVENT_${p.period_id}`
+      : p.purchase_number || String(p.id);
     if (!map.has(key)) map.set(key, []);
     map.get(key)!.push(p);
   }
