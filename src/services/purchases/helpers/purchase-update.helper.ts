@@ -3,8 +3,10 @@ import { RefundService } from '../../shared/refund.service';
 import { StockService } from '../../shared/stock.service';
 import { FeeService } from '../../shared/fee.service';
 import { InvoiceCalcService } from '../../shared/invoice-calc.service';
+import { ensureShipmentForOrderHelper } from '../../shared/helpers/order-fulfillment.helper';
 import { calculateOrderTotals } from '../../orders/helpers/orders-calculation.helper';
 import {
+  handleIdleTransitionHelper,
   handlePurchasedTransitionHelper,
   handleUnavailableTransitionHelper,
 } from './purchase-transitions.helper';
@@ -79,53 +81,101 @@ export async function updateConsolidatedPurchaseHelper(
 
   const primaryRow = await prisma.purchase.findFirst({
     where: { purchase_number: purchaseNumber },
-    select: { period_id: true },
+    orderBy: [{ id: 'asc' }],
+    select: { id: true, period_id: true },
   });
 
-  const rows = await prisma.purchase.findMany({
-    where: {
-      OR: [
-        ...(primaryRow?.period_id ? [{ period_id: primaryRow.period_id }] : []),
-        { purchase_number: purchaseNumber },
-        ...(submittedItemIds.length ? [{ id: { in: submittedItemIds } }] : []),
-        ...(submittedOrderItemIds.length ? [{ order_item_id: { in: submittedOrderItemIds } }] : []),
-      ],
-    },
-    include: {
-      period: true,
-      order_item: {
-        include: { order: { include: { customer: true } } },
+  const eventScopeWhere = primaryRow?.period_id
+    ? { period_id: primaryRow.period_id }
+    : { purchase_number: purchaseNumber };
+
+  const hasSubmittedItems = submittedItemIds.length > 0 || submittedOrderItemIds.length > 0;
+  const rows =
+    body._paginated && !hasSubmittedItems
+      ? []
+      : await prisma.purchase.findMany({
+          where: hasSubmittedItems
+            ? {
+                OR: [
+                  ...(submittedItemIds.length ? [{ id: { in: submittedItemIds } }] : []),
+                  ...(submittedOrderItemIds.length ? [{ order_item_id: { in: submittedOrderItemIds } }] : []),
+                ],
+              }
+            : eventScopeWhere,
+          select: {
+            id: true,
+            purchase_number: true,
+            batch_number: true,
+            purchase_date: true,
+            shopper_id: true,
+            period_id: true,
+            order_item_id: true,
+            product_id: true,
+            brand_name: true,
+            variation: true,
+            size: true,
+            quantity: true,
+            estimated_price: true,
+            actual_price: true,
+            price_difference: true,
+            status: true,
+            period: true,
+            order_item: {
+              include: { order: { include: { customer: true } } },
+            },
+          },
+        });
+
+  const wantsNoteUpdate = body.notes !== undefined || Array.isArray(body.sortingLines);
+  let nextSortingLines: any[] = Array.isArray(body.sortingLines) ? body.sortingLines : [];
+  let hasBatchSorting = nextSortingLines.length > 0;
+
+  if (wantsNoteUpdate || !Array.isArray(body.sortingLines)) {
+    const existingNoteRow = await prisma.purchase.findFirst({
+      where: {
+        ...eventScopeWhere,
+        notes: { not: null },
       },
-    },
-  });
-
-  const existingSorting = rows.reduce<any[]>((acc, r) => {
-    if (acc.length > 0) return acc;
-    return extractSortingFromNotes(r.notes).sortingLines;
-  }, []);
-  const existingCleanNotes = rows.reduce<string | null>((acc, r) => {
-    if (acc !== null) return acc;
-    return extractSortingFromNotes(r.notes).cleanNotes;
-  }, null);
-
-  const nextSortingLines = Array.isArray(body.sortingLines)
-    ? body.sortingLines
-    : existingSorting;
-  const nextCleanNotes =
-    body.notes !== undefined ? body.notes : existingCleanNotes;
+      orderBy: [{ id: 'asc' }],
+      select: { notes: true },
+    });
+    const extracted = extractSortingFromNotes(existingNoteRow?.notes);
+    if (!Array.isArray(body.sortingLines)) {
+      nextSortingLines = extracted.sortingLines;
+      hasBatchSorting = nextSortingLines.length > 0;
+    }
+    if (wantsNoteUpdate) {
+      const nextCleanNotes = body.notes !== undefined ? body.notes : extracted.cleanNotes;
+      const embeddedNotes = embedSortingIntoNotes(nextCleanNotes, nextSortingLines);
+      if (primaryRow?.id) {
+        await prisma.purchase.update({
+          where: { id: primaryRow.id },
+          data: { notes: embeddedNotes },
+        });
+        await prisma.purchase.updateMany({
+          where: {
+            ...eventScopeWhere,
+            id: { not: primaryRow.id },
+            notes: { not: null },
+          },
+          data: { notes: null },
+        });
+      }
+    }
+  }
 
   const commonData: any = {};
   if (body.paymentMethod !== undefined) commonData.payment_method = body.paymentMethod;
   if (body.receiptUrl !== undefined) commonData.receipt_url = body.receiptUrl;
-  if (body.notes !== undefined || Array.isArray(body.sortingLines)) {
-    commonData.notes = embedSortingIntoNotes(nextCleanNotes, nextSortingLines);
-  }
   if (body.shopperId !== undefined) commonData.shopper_id = Number(body.shopperId) || null;
 
-  const itemMap = new Map<number, any>();
+  const purchaseByIdMap = new Map<number, any>();
+  const orderItemByIdMap = new Map<number, any>();
   (body.items || []).forEach((it: any) => {
-    if (it.order_item_id) itemMap.set(Number(it.order_item_id), it);
-    if (it.id) itemMap.set(Number(it.id), it);
+    if (it.id) purchaseByIdMap.set(Number(it.id), it);
+    if (it.order_item_id && Number(it.order_item_id) !== Number(it.id)) {
+      orderItemByIdMap.set(Number(it.order_item_id), it);
+    }
   });
 
   // Track newly added/updated variants and sizes per product so they are synced to product detail
@@ -136,10 +186,12 @@ export async function updateConsolidatedPurchaseHelper(
       productSpecsMap.set(productId, { variants: new Set(), sizes: new Set(), buyPrices: [] });
     }
     const spec = productSpecsMap.get(productId)!;
-    const v = String(variant || '').trim();
-    const s = String(size || '').trim();
-    if (v && v !== '-' && v.toLowerCase() !== 'default') spec.variants.add(v);
-    if (s && s !== '-') spec.sizes.add(s);
+    for (const v of parseProductTagTokens(variant)) {
+      if (v && v !== '-' && v.toLowerCase() !== 'default') spec.variants.add(v);
+    }
+    for (const s of parseProductTagTokens(size)) {
+      if (s && s !== '-') spec.sizes.add(s);
+    }
     if (unitPrice && unitPrice > 0) spec.buyPrices.push(unitPrice);
   };
 
@@ -152,10 +204,22 @@ export async function updateConsolidatedPurchaseHelper(
     }
   }
 
-  const hasBatchSorting = nextSortingLines.length > 0;
+  const deferredShipmentOrderIds = new Set<number>();
+  const deferredRefreshOrderIds = new Set<number>();
+  const touchedProductIds = new Set<number>();
+
+  if (Object.keys(commonData).length > 0) {
+    await prisma.purchase.updateMany({
+      where: eventScopeWhere,
+      data: commonData,
+    });
+  }
 
   for (const row of rows) {
-    const itInput = (row.order_item_id ? itemMap.get(row.order_item_id) : undefined) || itemMap.get(row.id);
+    const itInput =
+      purchaseByIdMap.get(row.id) ||
+      (row.order_item_id ? orderItemByIdMap.get(row.order_item_id) : undefined);
+    if (!itInput) continue;
     const explicitDecision = itInput?.decision ? String(itInput.decision).toUpperCase() : undefined;
     const isCancelledToStock = explicitDecision === 'CANCELLED';
     const isRejected =
@@ -197,12 +261,18 @@ export async function updateConsolidatedPurchaseHelper(
         : Number(row.actual_price) / (row.quantity || 1);
 
     const activeProductId = row.product_id || row.order_item?.product_id || null;
-    recordProductSpec(
-      activeProductId,
-      nextVariation !== undefined ? nextVariation : (row.variation || row.order_item?.variation),
-      nextSize !== undefined ? nextSize : (row.size || row.order_item?.size),
-      unitPrice
-    );
+    const varChanged = nextVariation !== undefined && nextVariation !== (row.variation || row.order_item?.variation || null);
+    const sizeChanged = nextSize !== undefined && nextSize !== (row.size || row.order_item?.size || null);
+    if (varChanged || sizeChanged) {
+      recordProductSpec(
+        activeProductId,
+        varChanged ? nextVariation : null,
+        sizeChanged ? nextSize : null,
+        unitPrice
+      );
+    }
+
+    if (activeProductId) touchedProductIds.add(activeProductId);
 
     const specUpdateData: any = {};
     if (nextVariation !== undefined) specUpdateData.variation = nextVariation;
@@ -227,7 +297,6 @@ export async function updateConsolidatedPurchaseHelper(
       await prisma.purchase.update({
         where: { id: row.id },
         data: {
-          ...commonData,
           ...specUpdateData,
           ...(nextQty > 0 ? { quantity: nextQty } : {}),
           status: targetStatus as any,
@@ -279,7 +348,6 @@ export async function updateConsolidatedPurchaseHelper(
       await prisma.purchase.update({
         where: { id: row.id },
         data: {
-          ...commonData,
           ...specUpdateData,
           status: 'UNAVAILABLE',
           actual_price: cancelledActual,
@@ -316,7 +384,6 @@ export async function updateConsolidatedPurchaseHelper(
       await prisma.purchase.update({
         where: { id: row.id },
         data: {
-          ...commonData,
           ...specUpdateData,
           quantity: allocatedQty,
           status: 'PURCHASED',
@@ -383,7 +450,10 @@ export async function updateConsolidatedPurchaseHelper(
         order,
         row.order_item_id,
         fromStatus,
-        userId
+        userId,
+        deferredShipmentOrderIds,
+        refundService,
+        deferredRefreshOrderIds,
       );
       continue;
     }
@@ -399,10 +469,34 @@ export async function updateConsolidatedPurchaseHelper(
     const rowActual = unitPrice * row.quantity;
     const est = Number(row.estimated_price);
 
+    // Skip DB writes if nothing on this row or its linked order_item changed
+    const sameStatus = row.status === rowStatus;
+    const expectedOiPurchaseStatus =
+      rowStatus === 'PURCHASED'
+        ? 'PURCHASED'
+        : rowStatus === 'SORTING'
+          ? 'SORTING'
+          : 'WAITING_PURCHASE';
+    const orderItemInSync =
+      row.order_item.purchase_status === expectedOiPurchaseStatus &&
+      (rowStatus === 'PURCHASED'
+        ? ['AVAILABLE', 'KEPT', 'READY_TO_SHIP', 'SHIPPED', 'DELIVERED'].includes(fromStatus)
+        : rowStatus === 'SORTING'
+          ? fromStatus === 'SEARCHING'
+          : fromStatus === 'PENDING');
+    const samePrice = Math.abs(Number(row.actual_price) - rowActual) < 0.01;
+    const sameVar = nextVariation === undefined || (row.variation || null) === nextVariation;
+    const sameSize = nextSize === undefined || (row.size || null) === nextSize;
+    const prevKept = row.order_item.kept_until ? new Date(row.order_item.kept_until).getTime() : null;
+    const nextKept = keptUntilData === undefined ? prevKept : (keptUntilData ? keptUntilData.getTime() : null);
+    const sameKept = prevKept === nextKept;
+    if (sameStatus && orderItemInSync && samePrice && sameVar && sameSize && sameKept) {
+      continue;
+    }
+
     await prisma.purchase.update({
       where: { id: row.id },
       data: {
-        ...commonData,
         ...specUpdateData,
         status: rowStatus as any,
         actual_price: rowActual,
@@ -425,7 +519,10 @@ export async function updateConsolidatedPurchaseHelper(
         order,
         row.order_item_id,
         fromStatus,
-        userId
+        userId,
+        deferredShipmentOrderIds,
+        refundService,
+        deferredRefreshOrderIds,
       );
     } else {
       await prisma.order_item.update({
@@ -436,93 +533,103 @@ export async function updateConsolidatedPurchaseHelper(
           ...(keptUntilData !== undefined ? { kept_until: keptUntilData } : {}),
         },
       });
+
+      await handleIdleTransitionHelper(
+        prisma,
+        refundService,
+        order,
+        row.order_item_id,
+        fromStatus,
+        rowStatus as 'SORTING' | 'WAITING_PURCHASE',
+        userId,
+        deferredRefreshOrderIds,
+      );
     }
+  }
+
+  if (invoiceCalcService) {
+    for (const ordId of deferredRefreshOrderIds) {
+      await invoiceCalcService.refreshPaymentTarget({ order_id: ordId });
+    }
+  }
+
+  for (const ordId of deferredShipmentOrderIds) {
+    await ensureShipmentForOrderHelper(prisma, ordId);
   }
 
   // Sync any newly added variants or sizes back to product detail (products table)
   if (productSpecsMap.size > 0) {
-    const parseTagList = (raw?: string | null): string[] =>
-      raw
-        ? String(raw)
-            .split(/[,;\n]/)
-            .map((s) => s.trim())
-            .filter(Boolean)
-        : [];
-
-    for (const [productId, spec] of productSpecsMap.entries()) {
-      const existingProduct = await prisma.product.findUnique({
-        where: { id: productId },
-      });
-      if (!existingProduct) continue;
-
-      const existingVariants = parseTagList(existingProduct.variant);
-      const existingSizes = parseTagList(existingProduct.size);
-
-      const lowerExistingVars = new Set(existingVariants.map((v) => v.toLowerCase()));
-      const lowerExistingSizes = new Set(existingSizes.map((s) => s.toLowerCase()));
-
-      let hasChanges = false;
-      for (const v of spec.variants) {
-        if (!lowerExistingVars.has(v.toLowerCase())) {
-          existingVariants.push(v);
-          lowerExistingVars.add(v.toLowerCase());
-          hasChanges = true;
-        }
-      }
-      for (const s of spec.sizes) {
-        if (!lowerExistingSizes.has(s.toLowerCase())) {
-          existingSizes.push(s);
-          lowerExistingSizes.add(s.toLowerCase());
-          hasChanges = true;
-        }
-      }
-
-      if (hasChanges) {
-        await prisma.product.update({
-          where: { id: productId },
-          data: {
-            variant: existingVariants.length > 0 ? existingVariants.join(', ') : existingProduct.variant,
-            size: existingSizes.length > 0 ? existingSizes.join(', ') : existingProduct.size,
-          },
-        });
-      }
-    }
+    await mergeProductSpecsMapHelper(prisma, productSpecsMap);
   }
 
-  if (stockService && purchaseNumber) {
-    await syncPurchaseSpareStockHelper(prisma, stockService, purchaseNumber, userId);
+  if (
+    stockService &&
+    purchaseNumber &&
+    (Array.isArray(body.sortingLines) || touchedProductIds.size > 0)
+  ) {
+    await syncPurchaseSpareStockHelper(
+      prisma,
+      stockService,
+      purchaseNumber,
+      userId,
+      Array.isArray(body.sortingLines) ? undefined : touchedProductIds
+    );
   }
 
-  return rows.length > 0 ? rows[0].id : null;
+  return rows.length > 0 ? rows[0].id : primaryRow?.id || null;
 }
 
 export async function syncPurchaseSpareStockHelper(
   prisma: PrismaService,
   stockService: StockService,
   purchaseNumber: string,
-  userId?: number
+  userId?: number,
+  scopeProductIds?: Set<number>
 ) {
   if (!purchaseNumber) return;
 
+  const noteRow = await prisma.purchase.findFirst({
+    where: {
+      purchase_number: purchaseNumber,
+      notes: { contains: '<!--SORTING_DATA:' },
+    },
+    orderBy: [{ id: 'asc' }],
+    select: { notes: true },
+  });
+
+  const sortingLines = extractSortingFromNotes(noteRow?.notes).sortingLines;
+  if (sortingLines.length === 0) return;
+
   const batchRows = await prisma.purchase.findMany({
-    where: { purchase_number: purchaseNumber },
-    include: {
-      product: true,
-      period: true,
+    where: {
+      purchase_number: purchaseNumber,
+      ...(scopeProductIds && scopeProductIds.size > 0
+        ? {
+            OR: [
+              { product_id: { in: Array.from(scopeProductIds) } },
+              { order_item: { product_id: { in: Array.from(scopeProductIds) } } },
+            ],
+          }
+        : {}),
+    },
+    select: {
+      product_id: true,
+      status: true,
+      quantity: true,
+      order_item_id: true,
+      product: { select: { name: true } },
       order_item: {
-        include: { product: true },
+        select: {
+          product_id: true,
+          purchase_notes: true,
+          manual_product_name: true,
+          product: { select: { name: true } },
+        },
       },
     },
   });
 
   if (batchRows.length === 0) return;
-
-  const sortingLines = batchRows.reduce<any[]>((acc, r) => {
-    if (acc.length > 0) return acc;
-    return extractSortingFromNotes(r.notes).sortingLines;
-  }, []);
-
-  if (sortingLines.length === 0) return;
 
   // Map productId -> { sortingActualQty, manualRowPlannedQty, customerAllocatedQty, productName }
   const productMap = new Map<
@@ -582,6 +689,7 @@ export async function syncPurchaseSpareStockHelper(
       pid = nameToProductId.get(String(line.productName).trim().toLowerCase()) || null;
     }
     if (!pid) continue;
+    if (scopeProductIds && scopeProductIds.size > 0 && !scopeProductIds.has(pid)) continue;
     if (!productMap.has(pid)) {
       productMap.set(pid, {
         sortingActualQty: 0,
@@ -594,24 +702,29 @@ export async function syncPurchaseSpareStockHelper(
     entry.sortingActualQty += Math.max(0, Number(line.actualQty || 0));
   }
 
+  const scopedProdIds = Array.from(productMap.keys());
+  if (scopedProdIds.length === 0) return;
+
+  const spareGrouped = await prisma.inventory_movement.groupBy({
+    by: ['product_id'],
+    where: {
+      product_id: { in: scopedProdIds },
+      reference_type: 'PURCHASE_SPARE',
+      reference_id: { startsWith: `${purchaseNumber}:` },
+    },
+    _sum: { quantity: true },
+  });
+  const existingSpareMap = new Map<number, number>(
+    spareGrouped.map((g) => [g.product_id, Number(g._sum.quantity || 0)])
+  );
+
   for (const [productId, stats] of productMap.entries()) {
     const desiredSpareStock = Math.max(
       0,
       stats.sortingActualQty - stats.manualRowPlannedQty - stats.customerAllocatedQty
     );
     const refId = `${purchaseNumber}:${productId}`;
-    const spareMovements = await prisma.inventory_movement.findMany({
-      where: {
-        product_id: productId,
-        reference_type: 'PURCHASE_SPARE',
-        reference_id: refId,
-      },
-      select: { quantity: true },
-    });
-    const alreadyAddedSpare = spareMovements.reduce(
-      (sum, m) => sum + Number(m.quantity || 0),
-      0
-    );
+    const alreadyAddedSpare = existingSpareMap.get(productId) ?? 0;
     const delta = desiredSpareStock - alreadyAddedSpare;
     if (delta !== 0) {
       await stockService.addStockFromPurchase(
@@ -627,45 +740,40 @@ export async function syncPurchaseSpareStockHelper(
   }
 }
 
-export async function syncNewProductSpecsHelper(
-  prisma: PrismaService,
-  newProductSpecs: any[] = []
-) {
-  if (!Array.isArray(newProductSpecs) || newProductSpecs.length === 0) return;
+function parseProductTagTokens(raw?: string | null): string[] {
+  return raw
+    ? String(raw)
+        .split(/[,;\n]/)
+        .map((s) => s.trim())
+        .filter(Boolean)
+    : [];
+}
 
-  const productSpecsMap = new Map<number, { variants: Set<string>; sizes: Set<string> }>();
-  for (const sp of newProductSpecs) {
-    const pid = Number(sp?.productId || sp?.product_id || 0);
-    if (!pid) continue;
-    if (!productSpecsMap.has(pid)) {
-      productSpecsMap.set(pid, { variants: new Set(), sizes: new Set() });
+function dedupeTagList(raw?: string | null): { list: string[]; lowerSet: Set<string> } {
+  const list: string[] = [];
+  const lowerSet = new Set<string>();
+  for (const tag of parseProductTagTokens(raw)) {
+    const lower = tag.toLowerCase();
+    if (!lowerSet.has(lower)) {
+      lowerSet.add(lower);
+      list.push(tag);
     }
-    const spec = productSpecsMap.get(pid)!;
-    const v = String(sp?.variant || sp?.variation || '').trim();
-    const s = String(sp?.size || '').trim();
-    if (v && v !== '-' && v.toLowerCase() !== 'default') spec.variants.add(v);
-    if (s && s !== '-') spec.sizes.add(s);
   }
+  return { list, lowerSet };
+}
 
-  const parseTagList = (raw?: string | null): string[] =>
-    raw
-      ? String(raw)
-          .split(/[,;\n]/)
-          .map((s) => s.trim())
-          .filter(Boolean)
-      : [];
-
+async function mergeProductSpecsMapHelper(
+  prisma: PrismaService,
+  productSpecsMap: Map<number, { variants: Set<string>; sizes: Set<string> }>
+) {
   for (const [productId, spec] of productSpecsMap.entries()) {
     const existingProduct = await prisma.product.findUnique({
       where: { id: productId },
     });
     if (!existingProduct) continue;
 
-    const existingVariants = parseTagList(existingProduct.variant);
-    const existingSizes = parseTagList(existingProduct.size);
-
-    const lowerExistingVars = new Set(existingVariants.map((v) => v.toLowerCase()));
-    const lowerExistingSizes = new Set(existingSizes.map((s) => s.toLowerCase()));
+    const { list: existingVariants, lowerSet: lowerExistingVars } = dedupeTagList(existingProduct.variant);
+    const { list: existingSizes, lowerSet: lowerExistingSizes } = dedupeTagList(existingProduct.size);
 
     let hasChanges = false;
     for (const v of spec.variants) {
@@ -692,5 +800,32 @@ export async function syncNewProductSpecsHelper(
         },
       });
     }
+  }
+}
+
+export async function syncNewProductSpecsHelper(
+  prisma: PrismaService,
+  newProductSpecs: any[] = []
+) {
+  if (!Array.isArray(newProductSpecs) || newProductSpecs.length === 0) return;
+
+  const productSpecsMap = new Map<number, { variants: Set<string>; sizes: Set<string> }>();
+  for (const sp of newProductSpecs) {
+    const pid = Number(sp?.productId || sp?.product_id || 0);
+    if (!pid) continue;
+    if (!productSpecsMap.has(pid)) {
+      productSpecsMap.set(pid, { variants: new Set(), sizes: new Set() });
+    }
+    const spec = productSpecsMap.get(pid)!;
+    for (const v of parseProductTagTokens(sp?.variant || sp?.variation)) {
+      if (v && v !== '-' && v.toLowerCase() !== 'default') spec.variants.add(v);
+    }
+    for (const s of parseProductTagTokens(sp?.size)) {
+      if (s && s !== '-') spec.sizes.add(s);
+    }
+  }
+
+  if (productSpecsMap.size > 0) {
+    await mergeProductSpecsMapHelper(prisma, productSpecsMap);
   }
 }

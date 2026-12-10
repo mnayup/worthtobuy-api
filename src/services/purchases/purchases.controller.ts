@@ -26,8 +26,8 @@ export class PurchasesController {
   }
 
   @Get(":id")
-  async findOne(@Param("id") id: string) {
-    return this.purchasesService.findOne(Number(id));
+  async findOne(@Param("id") id: string, @Query() query: any) {
+    return this.purchasesService.findOne(Number(id), query);
   }
 
   @Post()

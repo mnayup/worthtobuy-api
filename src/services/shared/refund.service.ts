@@ -57,7 +57,11 @@ export class RefundService {
     const source_key = `ITEM-${order_item_id}-UNAVAILABLE`;
     const existing = await this.prisma.refund.findUnique({ where: { source_key } });
     if (!existing) return null;
-    if (existing.status === 'PAID') return existing;
+    if (existing.status === 'PAID' || existing.status === 'REJECTED') return existing;
+    if (existing.status === 'REQUESTED') {
+      await this.prisma.refund.delete({ where: { id: existing.id } });
+      return null;
+    }
     return this.prisma.refund.update({
       where: { id: existing.id },
       data: { status: 'REJECTED', notes: 'Dibatalkan otomatis karena barang kembali tersedia.' },

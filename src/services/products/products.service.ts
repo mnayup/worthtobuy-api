@@ -62,6 +62,11 @@ export class ProductsService {
         : {}),
     };
 
+    const isLite =
+      String(query.lite || '') === 'true' ||
+      String(query.lite || '') === '1' ||
+      String(query.includeStocks || '') === 'false';
+
     const [rows, total] = await Promise.all([
       this.prisma.product.findMany({
         where,
@@ -70,30 +75,92 @@ export class ProductsService {
         orderBy: { created_at: 'desc' },
         include: {
           period: { select: { id: true, name: true, code: true, type: true } },
-          purchases: {
-            where: { status: { in: ['SORTING', 'PURCHASED'] } },
-            select: {
-              id: true,
-              purchase_number: true,
-              order_item_id: true,
-              status: true,
-              variation: true,
-              size: true,
-              quantity: true,
-              notes: true,
-            },
-          },
-          order_items: {
-            where: {
-              fulfillment_status: { not: 'UNAVAILABLE' },
-              order: { deleted_at: null, status: { not: 'CANCELLED' } },
-            },
-            select: { variation: true, size: true, quantity: true },
-          },
         },
       }),
       this.prisma.product.count({ where }),
     ]);
+
+    if (isLite) {
+      const data = lowStock
+        ? rows.filter(
+            (row: any) =>
+              ['READY_STOCK', 'BOTH'].includes(row.stock_mode) &&
+              row.stock_quantity - row.reserved_quantity <= row.low_stock_threshold
+          )
+        : rows;
+      return { data, total: lowStock ? data.length : total, page, limit };
+    }
+
+    const availProductIds = rows
+      .filter(
+        (r: any) =>
+          Math.max(0, Number(r.stock_quantity || 0) - Number(r.reserved_quantity || 0)) > 0
+      )
+      .map((r: any) => r.id);
+
+    const purchasesByProduct = new Map<number, any[]>();
+    const orderItemsByProduct = new Map<number, any[]>();
+    const sortingByBatch = new Map<string, any[]>();
+
+    if (availProductIds.length > 0) {
+      const [availPurchases, availOrderItems] = await Promise.all([
+        this.prisma.purchase.findMany({
+          where: {
+            product_id: { in: availProductIds },
+            status: { in: ['SORTING', 'PURCHASED'] },
+          },
+          select: {
+            id: true,
+            product_id: true,
+            purchase_number: true,
+            order_item_id: true,
+            status: true,
+            variation: true,
+            size: true,
+            quantity: true,
+          },
+        }),
+        this.prisma.order_item.findMany({
+          where: {
+            product_id: { in: availProductIds },
+            fulfillment_status: { not: 'UNAVAILABLE' },
+            order: { deleted_at: null, status: { not: 'CANCELLED' } },
+          },
+          select: { product_id: true, variation: true, size: true, quantity: true },
+        }),
+      ]);
+
+      const distinctBatchNums = Array.from(
+        new Set(availPurchases.map((p) => p.purchase_number).filter(Boolean))
+      );
+      if (distinctBatchNums.length > 0) {
+        const noteRows = await this.prisma.purchase.findMany({
+          where: {
+            purchase_number: { in: distinctBatchNums },
+            notes: { contains: '<!--SORTING_DATA:' },
+          },
+          distinct: ['purchase_number'],
+          select: { purchase_number: true, notes: true },
+        });
+        for (const nr of noteRows) {
+          const { sortingLines } = extractSortingFromNotes(nr.notes);
+          if (sortingLines.length > 0) {
+            sortingByBatch.set(nr.purchase_number, sortingLines);
+          }
+        }
+      }
+
+      for (const p of availPurchases) {
+        if (!p.product_id) continue;
+        if (!purchasesByProduct.has(p.product_id)) purchasesByProduct.set(p.product_id, []);
+        purchasesByProduct.get(p.product_id)!.push(p);
+      }
+      for (const oi of availOrderItems) {
+        if (!oi.product_id) continue;
+        if (!orderItemsByProduct.has(oi.product_id)) orderItemsByProduct.set(oi.product_id, []);
+        orderItemsByProduct.get(oi.product_id)!.push(oi);
+      }
+    }
 
     const parseTags = (raw?: string | null): string[] =>
       raw
@@ -108,8 +175,15 @@ export class ProductsService {
         0,
         Number(row.stock_quantity || 0) - Number(row.reserved_quantity || 0)
       );
-      const allPurchases = Array.isArray(row.purchases) ? row.purchases : [];
-      const activeOrderItems = Array.isArray(row.order_items) ? row.order_items : [];
+      if (totalAvail <= 0) {
+        return {
+          ...row,
+          available_variant_stocks: [],
+        };
+      }
+
+      const allPurchases = purchasesByProduct.get(row.id) || [];
+      const activeOrderItems = orderItemsByProduct.get(row.id) || [];
 
       let availableVariantStocks: Array<{
         variant: string;
@@ -142,9 +216,9 @@ export class ProductsService {
       for (const p of allPurchases) {
         const pNum = p.purchase_number || `ROW_${p.id}`;
         if (seenSortingBatches.has(pNum)) continue;
-        const { sortingLines } = extractSortingFromNotes(p.notes);
+        seenSortingBatches.add(pNum);
+        const sortingLines = p.purchase_number ? sortingByBatch.get(p.purchase_number) || [] : [];
         if (sortingLines.length > 0) {
-          seenSortingBatches.add(pNum);
           const matchingLines = sortingLines.filter(
             (l: any) =>
               Number(l.productId || l.product_id || 0) === row.id ||
@@ -170,7 +244,7 @@ export class ProductsService {
         }
       }
 
-      if (stockMap.size > 0 && totalAvail > 0) {
+      if (stockMap.size > 0) {
         for (const oi of activeOrderItems) {
           const vRaw = String(oi.variation || '').trim();
           const sRaw = String(oi.size || '').trim();
@@ -204,7 +278,7 @@ export class ProductsService {
           .filter((entry) => entry.available > 0);
       }
 
-      if (availableVariantStocks.length === 0 && totalAvail > 0) {
+      if (availableVariantStocks.length === 0) {
         const variants = parseTags(row.variant);
         const sizes = parseTags(row.size);
         const vList = variants.length > 0 ? variants : [''];
@@ -221,9 +295,8 @@ export class ProductsService {
         }
       }
 
-      const { purchases, order_items, ...rest } = row;
       return {
-        ...rest,
+        ...row,
         available_variant_stocks: availableVariantStocks,
       };
     });
