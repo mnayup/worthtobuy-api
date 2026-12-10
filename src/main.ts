@@ -1,4 +1,5 @@
 import { NestFactory } from '@nestjs/core';
+import * as express from 'express';
 import helmet from 'helmet';
 import * as morgan from 'morgan';
 import { AppModule } from './app.module';
@@ -7,7 +8,9 @@ import { SerializeInterceptor } from './common/interceptors/serialize.intercepto
 import { ReminderService } from './services/shared/reminder.service';
 
 async function bootstrap() {
-  const app = await NestFactory.create(AppModule);
+  const app = await NestFactory.create(AppModule, { bodyParser: false });
+  app.use(express.json({ limit: '50mb' }));
+  app.use(express.urlencoded({ limit: '50mb', extended: true }));
 
   app.use(helmet({
     crossOriginResourcePolicy: { policy: 'cross-origin' },
