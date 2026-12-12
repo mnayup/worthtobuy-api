@@ -20,6 +20,36 @@ export class RefundService {
         data: { status: 'REJECTED', notes: 'Dibatalkan otomatis karena tidak ada lagi kelebihan pembayaran.' },
       });
     }
+
+    const invWithUnavail = await this.prisma.invoice.findUnique({
+      where: { id: invoice_id },
+      select: {
+        orders: {
+          select: {
+            order: {
+              select: {
+                items: {
+                  where: { fulfillment_status: 'UNAVAILABLE' },
+                  select: {
+                    manual_product_name: true,
+                    product: { select: { name: true } },
+                  },
+                },
+              },
+            },
+          },
+        },
+      },
+    });
+    const unavailNames = (invWithUnavail?.orders || [])
+      .flatMap((l) => l.order?.items || [])
+      .map((it) => it.product?.name || it.manual_product_name)
+      .filter(Boolean) as string[];
+    const reason =
+      unavailNames.length > 0
+        ? `Kelebihan pembayaran akibat barang tidak tersedia (${[...new Set(unavailNames)].join(', ')}).`
+        : 'Kelebihan pembayaran terdeteksi otomatis.';
+
     if (existing?.status === 'PAID') {
       await this.prisma.refund.update({ where: { id: existing.id }, data: { source_key: null } });
     } else if (existing) {
@@ -27,7 +57,7 @@ export class RefundService {
         where: { id: existing.id },
         data: {
           amount,
-          reason: 'Kelebihan pembayaran terdeteksi otomatis.',
+          reason,
           invoice_id,
         },
       });
@@ -36,7 +66,7 @@ export class RefundService {
       where: { source_key },
       update: {
         amount,
-        reason: 'Kelebihan pembayaran terdeteksi otomatis.',
+        reason,
         invoice_id,
         source: 'OVERPAYMENT',
       },
@@ -44,7 +74,7 @@ export class RefundService {
         refund_number: sequence('REF-AUTO'),
         invoice_id,
         amount,
-        reason: 'Kelebihan pembayaran terdeteksi otomatis.',
+        reason,
         source: 'OVERPAYMENT',
         source_key,
         auto_generated: true,

@@ -11,7 +11,11 @@ import {
   validateShipmentPaymentPreconditions,
   validateShipmentTransition,
 } from './helpers/shipment-sync.helper';
-import { ensureShipmentForOrderHelper } from '../shared/helpers/order-fulfillment.helper';
+import {
+  buildItemsToPackSummary,
+  ensureShipmentForOrderHelper,
+  sanitizeShipmentPayloadActiveItems,
+} from '../shared/helpers/order-fulfillment.helper';
 
 @Injectable()
 export class ShipmentsService {
@@ -41,6 +45,9 @@ export class ShipmentsService {
     const items = await this.prisma.order_item.findMany({ where: { order_id } });
     await this.prisma.$transaction(async (tx) => {
       for (const item of items) {
+        if (item.fulfillment_status === 'UNAVAILABLE') {
+          continue;
+        }
         if (
           ['SHIPPED', 'DELIVERED'].includes(item.fulfillment_status) &&
           nextStatus === 'SHIPPED'
@@ -81,11 +88,22 @@ export class ShipmentsService {
     });
   }
 
+  private readonly activeItemInclude = {
+    where: { fulfillment_status: { not: 'UNAVAILABLE' as const } },
+    include: { product: true },
+  };
+
+  private readonly activeShipmentWhere = {
+    order: { deleted_at: null },
+    OR: [
+      { order: { items: { some: { fulfillment_status: { not: 'UNAVAILABLE' as const } } } } },
+      { shipment_orders: { some: { order: { items: { some: { fulfillment_status: { not: 'UNAVAILABLE' as const } } } } } } },
+    ],
+  };
+
   async getSummary() {
     const shipments = await this.prisma.shipment.findMany({
-      where: {
-        order: { deleted_at: null },
-      },
+      where: this.activeShipmentWhere,
       select: { status: true },
     });
     const summary: Record<string, number> = {
@@ -117,59 +135,61 @@ export class ShipmentsService {
       query.courier && query.courier !== 'ALL' ? String(query.courier) : undefined;
 
     const where: any = {
-      order: { deleted_at: null },
-      ...(status ? { status } : {}),
-      ...(courierFilter ? { courier: { contains: courierFilter, mode: 'insensitive' } } : {}),
-      ...(search
-        ? {
-          OR: [
-            { tracking_number: { contains: search, mode: 'insensitive' } },
-            { courier: { contains: search, mode: 'insensitive' } },
-            { customer: { full_name: { contains: search, mode: 'insensitive' } } },
-            { customer: { customer_code: { contains: search, mode: 'insensitive' } } },
-            { customer: { whatsapp: { contains: search } } },
-            { order: { order_number: { contains: search, mode: 'insensitive' } } },
-            { shipment_orders: { some: { order: { order_number: { contains: search, mode: 'insensitive' } } } } },
-            { address: { contains: search, mode: 'insensitive' } },
-            { service_type: { contains: search, mode: 'insensitive' } },
-            { notes: { contains: search, mode: 'insensitive' } },
-            {
-              order: {
-                items: { some: { product: { name: { contains: search, mode: 'insensitive' } } } },
-              },
-            },
-            {
-              order: {
-                items: {
-                  some: { manual_product_name: { contains: search, mode: 'insensitive' } },
+      AND: [
+        this.activeShipmentWhere,
+        ...(status ? [{ status }] : []),
+        ...(courierFilter ? [{ courier: { contains: courierFilter, mode: 'insensitive' } }] : []),
+        ...(search
+          ? [{
+            OR: [
+              { tracking_number: { contains: search, mode: 'insensitive' } },
+              { courier: { contains: search, mode: 'insensitive' } },
+              { customer: { full_name: { contains: search, mode: 'insensitive' } } },
+              { customer: { customer_code: { contains: search, mode: 'insensitive' } } },
+              { customer: { whatsapp: { contains: search } } },
+              { order: { order_number: { contains: search, mode: 'insensitive' } } },
+              { shipment_orders: { some: { order: { order_number: { contains: search, mode: 'insensitive' } } } } },
+              { address: { contains: search, mode: 'insensitive' } },
+              { service_type: { contains: search, mode: 'insensitive' } },
+              { notes: { contains: search, mode: 'insensitive' } },
+              {
+                order: {
+                  items: { some: { fulfillment_status: { not: 'UNAVAILABLE' as const }, product: { name: { contains: search, mode: 'insensitive' } } } },
                 },
               },
-            },
-            {
-              shipment_orders: {
-                some: {
-                  order: {
-                    items: {
-                      some: { product: { name: { contains: search, mode: 'insensitive' } } },
+              {
+                order: {
+                  items: {
+                    some: { fulfillment_status: { not: 'UNAVAILABLE' as const }, manual_product_name: { contains: search, mode: 'insensitive' } },
+                  },
+                },
+              },
+              {
+                shipment_orders: {
+                  some: {
+                    order: {
+                      items: {
+                        some: { fulfillment_status: { not: 'UNAVAILABLE' as const }, product: { name: { contains: search, mode: 'insensitive' } } },
+                      },
                     },
                   },
                 },
               },
-            },
-            {
-              shipment_orders: {
-                some: {
-                  order: {
-                    items: {
-                      some: { manual_product_name: { contains: search, mode: 'insensitive' } },
+              {
+                shipment_orders: {
+                  some: {
+                    order: {
+                      items: {
+                        some: { fulfillment_status: { not: 'UNAVAILABLE' as const }, manual_product_name: { contains: search, mode: 'insensitive' } },
+                      },
                     },
                   },
                 },
               },
-            },
-          ],
-        }
-        : {}),
+            ],
+          }]
+          : []),
+      ],
     };
 
     const [data, total] = await Promise.all([
@@ -183,7 +203,7 @@ export class ShipmentsService {
           shipping_counter: true,
           order: {
             include: {
-              items: { include: { product: true } },
+              items: this.activeItemInclude,
               payments: {
                 where: { deleted_at: null },
                 orderBy: [{ payment_date: 'desc' }, { id: 'desc' }],
@@ -206,7 +226,7 @@ export class ShipmentsService {
             include: {
               order: {
                 include: {
-                  items: { include: { product: true } },
+                  items: this.activeItemInclude,
                   payments: {
                     where: { deleted_at: null },
                     orderBy: [{ payment_date: 'desc' }, { id: 'desc' }],
@@ -232,18 +252,23 @@ export class ShipmentsService {
       this.prisma.shipment.count({ where }),
     ]);
 
-    return { data, total, page, limit };
+    return {
+      data: data.map((row) => sanitizeShipmentPayloadActiveItems(row)),
+      total,
+      page,
+      limit,
+    };
   }
 
   async findOne(id: number) {
-    return this.prisma.shipment.findUniqueOrThrow({
+    const shipment = await this.prisma.shipment.findUniqueOrThrow({
       where: { id },
       include: {
         customer: true,
         shipping_counter: true,
         order: {
           include: {
-            items: { include: { product: true } },
+            items: this.activeItemInclude,
             invoice_links: { include: { invoice: true } },
           },
         },
@@ -251,7 +276,7 @@ export class ShipmentsService {
           include: {
             order: {
               include: {
-                items: { include: { product: true } },
+                items: this.activeItemInclude,
                 invoice_links: { include: { invoice: true } },
               },
             },
@@ -259,6 +284,7 @@ export class ShipmentsService {
         },
       },
     });
+    return sanitizeShipmentPayloadActiveItems(shipment);
   }
 
   async create(body: any, user_id?: number) {
@@ -563,15 +589,7 @@ export class ShipmentsService {
     );
 
     // Build consolidated items notes
-    const allItems = allOrders.flatMap((o) => o.items || []);
-    const itemsSummary = allItems
-      .map(
-        (i) =>
-          `${i.quantity}x ${i.product?.name || i.manual_product_name || 'Item'}${
-            i.variation ? ` (${i.variation})` : ''
-          }${i.size ? ` (${i.size})` : ''}${i.color ? ` [${i.color}]` : ''}`
-      )
-      .join(', ');
+    const itemsSummary = buildItemsToPackSummary(allOrders, true);
 
     const orderNumbersList = allOrders
       .map((o) => o.order_number)
@@ -800,15 +818,7 @@ export class ShipmentsService {
         newPrimaryOrderId = remainingOrders[0].id;
       }
 
-      const remainingItems = remainingOrders.flatMap((o) => o.items || []);
-      const remainingSummary = remainingItems
-        .map(
-          (i) =>
-            `${i.quantity}x ${i.product?.name || i.manual_product_name || 'Item'}${
-              i.variation ? ` (${i.variation})` : ''
-            }${i.size ? ` (${i.size})` : ''}${i.color ? ` [${i.color}]` : ''}`
-        )
-        .join(', ');
+      const remainingSummary = buildItemsToPackSummary(remainingOrders, true);
 
       const remainingCost = remainingOrders.reduce(
         (sum, o) => sum + getBaseOrderShipping(o),
@@ -899,15 +909,7 @@ export class ShipmentsService {
       // 3. Create new shipment(s) for the separated orders
       const createdShipments = [];
       for (const sepOrd of ordersToSeparate) {
-        const sepItems = sepOrd.items || [];
-        const sepSummary = sepItems
-          .map(
-            (i: any) =>
-              `${i.quantity}x ${i.product?.name || i.manual_product_name || 'Item'}${
-                i.variation ? ` (${i.variation})` : ''
-              }${i.size ? ` (${i.size})` : ''}${i.color ? ` [${i.color}]` : ''}`
-          )
-          .join(', ');
+        const sepSummary = buildItemsToPackSummary([sepOrd], true);
 
         const newShip = await tx.shipment.create({
           data: {

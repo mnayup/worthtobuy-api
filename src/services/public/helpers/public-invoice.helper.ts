@@ -5,18 +5,36 @@ import {
   applyPublicShippingAndStoragePreferences,
 } from './public-payment-submission.helper';
 import { DEFAULT_SHIPMENT_CONFIG } from '../../settings/settings.service';
+import { InvoiceCalcService } from '../../shared/invoice-calc.service';
+import { enrichInvoiceWithCalculations } from '../../shared/helpers/invoice-summary.helper';
 
 export async function fetchPublicInvoiceData(
   prisma: PrismaService,
-  invoiceNumber: string
+  invoiceNumber: string,
+  invoiceCalcService?: InvoiceCalcService,
 ) {
   if (!invoiceNumber || !invoiceNumber.trim()) {
     throw new NotFoundException('Nomor invoice tidak valid.');
   }
   const cleanNumber = invoiceNumber.trim();
-  const invoice = await prisma.invoice.findFirst({
+  const baseInvoice = await prisma.invoice.findFirst({
     where: {
       invoice_number: cleanNumber,
+      deleted_at: null,
+    },
+    select: { id: true },
+  });
+  if (!baseInvoice) {
+    throw new NotFoundException(`Invoice "${cleanNumber}" tidak ditemukan.`);
+  }
+
+  if (invoiceCalcService) {
+    await invoiceCalcService.refreshInvoicePayment(baseInvoice.id);
+  }
+
+  const invoice = await prisma.invoice.findFirst({
+    where: {
+      id: baseInvoice.id,
       deleted_at: null,
     },
     include: {
@@ -124,27 +142,7 @@ export async function fetchPublicInvoiceData(
     (invoice as any).status = 'CUSTOMER_CHECKED';
   }
 
-  // Ensure total_bill and outstanding_amount exclude unavailable orders/items
-  if (Array.isArray(invoice.orders) && invoice.orders.length > 0) {
-    const isOrderUnavailable = (ord: any) =>
-      ord?.status === 'UNAVAILABLE' ||
-      (Array.isArray(ord?.items) &&
-        ord.items.length > 0 &&
-        ord.items.every((it: any) => it.fulfillment_status === 'UNAVAILABLE'));
-
-    const calculatedTotalBill = invoice.orders.reduce((sum, link) => {
-      if (isOrderUnavailable(link.order)) return sum;
-      return sum + Number(link.order?.total_bill ?? link.snapshot_amount ?? 0);
-    }, 0);
-
-    const paidAmount = Number(invoice.paid_amount || 0);
-    const depositAmount = Number(invoice.deposit_amount || 0);
-    const effectivePaid = paidAmount + depositAmount;
-    const calculatedOutstanding = Math.max(0, calculatedTotalBill - effectivePaid);
-
-    (invoice as any).total_bill = calculatedTotalBill;
-    (invoice as any).outstanding_amount = calculatedOutstanding;
-  }
+  await enrichInvoiceWithCalculations(prisma, invoice);
 
   const [rawSettings, brandRecord, invoiceRecord, shippingCounters] = await Promise.all([
     prisma.setting.findMany(),

@@ -24,7 +24,7 @@ export const DEFAULT_FEE_RULES: FeeRule[] = [
   { id: 'fee-10', label: '> Rp699.000', min: 699_001, max: null, type: 'PERCENT', value: 7, active: true },
 ];
 
-function normaliseRules(value: unknown): FeeRule[] {
+export function normaliseRules(value: unknown): FeeRule[] {
   if (!Array.isArray(value)) return DEFAULT_FEE_RULES;
   const rules = value
     .map((rule: any, index) => ({
@@ -39,6 +39,127 @@ function normaliseRules(value: unknown): FeeRule[] {
     .filter(rule => Number.isFinite(rule.min) && Number.isFinite(rule.value))
     .sort((a, b) => a.min - b.min);
   return rules.length ? rules : DEFAULT_FEE_RULES;
+}
+
+export function calculateServiceFeeFromRules(amount: number, rules: FeeRule[]) {
+  const safeAmount = Math.max(0, Number(amount || 0));
+  const activeRules = rules.filter(rule => rule.active !== false).sort((a, b) => a.min - b.min);
+  const matched =
+    activeRules.find(rule => safeAmount >= rule.min && (rule.max === null || safeAmount <= rule.max)) ||
+    activeRules[activeRules.length - 1] ||
+    DEFAULT_FEE_RULES[0];
+  const fee = matched.type === 'PERCENT' ? safeAmount * (matched.value / 100) : matched.value;
+  return { fee: Math.round(fee), rule: matched };
+}
+
+export function calculateItemsServiceFeeFromRules(
+  items: Array<Record<string, any>>,
+  rules: FeeRule[],
+) {
+  let totalFee = 0;
+  const itemBreakdown: Array<{
+    unitPrice: number;
+    quantity: number;
+    unitFee: number;
+    totalFee: number;
+    rule: FeeRule;
+    isUnavailable: boolean;
+  }> = [];
+
+  for (const item of items) {
+    const isUnavailable =
+      (item.fulfillment_status || item.fulfillmentStatus) === 'UNAVAILABLE';
+    const unitPrice = Number(
+      item.unit_price_foreign ??
+      item.unitPriceForeign ??
+      item.target_price_idr ??
+      item.targetPriceIdr ??
+      item.price ??
+      0
+    );
+    const qty = Math.max(1, Number(item.quantity || 1));
+    const { fee: unitFee, rule } = calculateServiceFeeFromRules(unitPrice, rules);
+    const subtotalFee = isUnavailable ? 0 : unitFee * qty;
+    totalFee += subtotalFee;
+    itemBreakdown.push({
+      unitPrice,
+      quantity: qty,
+      unitFee: isUnavailable ? 0 : unitFee,
+      totalFee: subtotalFee,
+      rule,
+      isUnavailable,
+    });
+  }
+
+  return {
+    fee: Math.round(totalFee),
+    itemBreakdown,
+  };
+}
+
+/**
+ * Allocates an order's service_fee across its items without shifting
+ * UNAVAILABLE items' Jastip fee share onto sibling active items.
+ */
+export function allocateOrderItemJastipFees(
+  items: Array<Record<string, any>>,
+  orderServiceFee: number,
+  rules: FeeRule[],
+  isOrderUnavailable = false,
+  isAutoFee = true,
+): number[] {
+  if (isOrderUnavailable || orderServiceFee <= 0 || items.length === 0) {
+    return items.map(() => 0);
+  }
+
+  const rawAutoFees = items.map((it) => {
+    const unitPrice = Number(
+      it.unit_price_foreign ??
+      it.unitPriceForeign ??
+      it.target_price_idr ??
+      it.targetPriceIdr ??
+      it.price ??
+      0,
+    );
+    const qty = Math.max(1, Number(it.quantity || 1));
+    return calculateServiceFeeFromRules(unitPrice, rules).fee * qty;
+  });
+
+  const isRowUnavailList = items.map(
+    (it) =>
+      isOrderUnavailable ||
+      (it.fulfillment_status || it.fulfillmentStatus) === 'UNAVAILABLE',
+  );
+
+  const sumAllRaw = rawAutoFees.reduce((s, f) => s + f, 0);
+  const sumActiveRaw = rawAutoFees.reduce(
+    (s, f, idx) => (isRowUnavailList[idx] ? s : s + f),
+    0,
+  );
+  const firstActiveIdx = isRowUnavailList.findIndex((u) => !u);
+  if (firstActiveIdx === -1) {
+    return items.map(() => 0);
+  }
+
+  // If the order's DB service_fee still includes unavailable items (legacy un-recalculated
+  // AUTO order or MANUAL fee), scale against sumAllRaw so unavailable items keep their
+  // theoretical denominator and never inflate sibling active items' Jastip fees.
+  const isLegacyUnreducedAuto =
+    isAutoFee &&
+    sumAllRaw !== sumActiveRaw &&
+    Math.abs(orderServiceFee - sumAllRaw) <= 1;
+  const useAllRawDenominator =
+    sumAllRaw > 0 && (!isAutoFee || isLegacyUnreducedAuto);
+
+  const denominator = useAllRawDenominator ? sumAllRaw : sumActiveRaw;
+
+  return items.map((_it, idx) => {
+    if (isRowUnavailList[idx]) return 0;
+    if (denominator > 0) {
+      return Math.round((rawAutoFees[idx] / denominator) * orderServiceFee);
+    }
+    return idx === firstActiveIdx ? orderServiceFee : 0;
+  });
 }
 
 @Injectable()
@@ -57,39 +178,10 @@ export class FeeService {
   }
 
   calculateServiceFee(amount: number, rules: FeeRule[]) {
-    const safeAmount = Math.max(0, Number(amount || 0));
-    const activeRules = rules.filter(rule => rule.active !== false).sort((a, b) => a.min - b.min);
-    const matched =
-      activeRules.find(rule => safeAmount >= rule.min && (rule.max === null || safeAmount <= rule.max)) ||
-      activeRules[activeRules.length - 1] ||
-      DEFAULT_FEE_RULES[0];
-    const fee = matched.type === 'PERCENT' ? safeAmount * (matched.value / 100) : matched.value;
-    return { fee: Math.round(fee), rule: matched };
+    return calculateServiceFeeFromRules(amount, rules);
   }
 
   calculateItemsServiceFee(items: Array<Record<string, any>>, rules: FeeRule[]) {
-    let totalFee = 0;
-    const itemBreakdown: Array<{ unitPrice: number; quantity: number; unitFee: number; totalFee: number; rule: FeeRule }> = [];
-
-    for (const item of items) {
-      const unitPrice = Number(
-        item.unit_price_foreign ??
-        item.unitPriceForeign ??
-        item.target_price_idr ??
-        item.targetPriceIdr ??
-        item.price ??
-        0
-      );
-      const qty = Math.max(1, Number(item.quantity || 1));
-      const { fee: unitFee, rule } = this.calculateServiceFee(unitPrice, rules);
-      const subtotalFee = unitFee * qty;
-      totalFee += subtotalFee;
-      itemBreakdown.push({ unitPrice, quantity: qty, unitFee, totalFee: subtotalFee, rule });
-    }
-
-    return {
-      fee: Math.round(totalFee),
-      itemBreakdown,
-    };
+    return calculateItemsServiceFeeFromRules(items, rules);
   }
 }

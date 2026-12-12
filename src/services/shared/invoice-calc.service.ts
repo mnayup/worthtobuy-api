@@ -6,6 +6,10 @@ import {
   ensureShipmentForOrderHelper,
 } from './helpers/order-fulfillment.helper';
 import { isOrderFullyPaid } from '../shipments/helpers/shipment-sync.helper';
+import {
+  loadFeeRulesBundle,
+  recalculateOrderTotalsForActiveItems,
+} from './helpers/invoice-summary.helper';
 
 @Injectable()
 export class InvoiceCalcService {
@@ -55,6 +59,37 @@ export class InvoiceCalcService {
   }
 
   async refreshInvoicePayment(invoice_id: number, options?: { revertCustomerCheck?: boolean }) {
+    const preLinks = await this.prisma.invoice_order.findMany({
+      where: { invoice_id },
+      select: { order_id: true },
+    });
+    if (preLinks.length > 0) {
+      const rulesBundle = await loadFeeRulesBundle(this.prisma);
+      let anySkippedPaidUnavail = false;
+      for (const l of preLinks) {
+        const res = await recalculateOrderTotalsForActiveItems(
+          this.prisma,
+          l.order_id,
+          rulesBundle,
+        );
+        if (res.skipped) anySkippedPaidUnavail = true;
+      }
+      if (!anySkippedPaidUnavail) {
+        const preOrderIds = preLinks.map((l) => l.order_id);
+        await this.prisma.refund.deleteMany({
+          where: {
+            source: 'UNAVAILABLE_ITEM',
+            status: 'REQUESTED',
+            deleted_at: null,
+            OR: [
+              { invoice_id },
+              { order_id: { in: preOrderIds } },
+            ],
+          },
+        });
+      }
+    }
+
     const invoice = await this.prisma.invoice.findUniqueOrThrow({
       where: { id: invoice_id },
       include: {
@@ -484,15 +519,6 @@ export class InvoiceCalcService {
     }
 
     await this.refundService.ensureOverpaymentRefund(invoice_id, overpayment_amount);
-    if (orderIds.length) {
-      const unavailableItems = await this.prisma.order_item.findMany({
-        where: { order_id: { in: orderIds }, fulfillment_status: 'UNAVAILABLE' },
-        select: { id: true },
-      });
-      for (const item of unavailableItems) {
-        await this.refundService.ensureUnavailableItemRefund(item.id);
-      }
-    }
 
     if (invoice.customer_id) {
       await this.syncCustomerDepositBalance(invoice.customer_id);
@@ -502,6 +528,8 @@ export class InvoiceCalcService {
   }
 
   async refreshOrderPayment(order_id: number) {
+    await recalculateOrderTotalsForActiveItems(this.prisma, order_id);
+
     const [order, payments, pendingPayments, invoiceLinks] = await Promise.all([
       this.prisma.order.findUniqueOrThrow({ where: { id: order_id } }),
       this.prisma.payment.findMany({ where: { order_id, status: 'VERIFIED', deleted_at: null } }),
@@ -641,13 +669,6 @@ export class InvoiceCalcService {
       await this.ensurePurchasesForOrder(order_id);
     }
 
-    const unavailableItems = await this.prisma.order_item.findMany({
-      where: { order_id, fulfillment_status: 'UNAVAILABLE' },
-      select: { id: true },
-    });
-    for (const item of unavailableItems) {
-      await this.refundService.ensureUnavailableItemRefund(item.id);
-    }
     return updated;
   }
 

@@ -1165,6 +1165,7 @@ export class PurchasesService {
         item.fulfillment_status,
         userId
       );
+      await this.invoiceCalcService.refreshPaymentTarget({ order_id: data.order_item.order_id });
     } else if (status === 'UNAVAILABLE' && data.order_item) {
       await handleUnavailableTransitionHelper(
         this.prisma,
@@ -1174,6 +1175,7 @@ export class PurchasesService {
         item.fulfillment_status,
         userId
       );
+      await this.invoiceCalcService.refreshPaymentTarget({ order_id: data.order_item.order_id });
     }
 
     return data;
@@ -1284,6 +1286,7 @@ export class PurchasesService {
           from_status,
           userId
         );
+        await this.invoiceCalcService.refreshPaymentTarget({ order_id: order.id });
       } else if (body.status === 'UNAVAILABLE') {
         await handleUnavailableTransitionHelper(
           this.prisma,
@@ -1293,6 +1296,7 @@ export class PurchasesService {
           from_status,
           userId
         );
+        await this.invoiceCalcService.refreshPaymentTarget({ order_id: order.id });
       }
     }
 

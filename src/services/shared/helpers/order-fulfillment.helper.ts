@@ -2,6 +2,58 @@ import { PrismaService } from '../../../config/prisma/prisma.service';
 import { sequence } from '../../../common/utils/http.utils';
 import { isOrderFullyPaid } from '../../shipments/helpers/shipment-sync.helper';
 
+export function getActiveShipmentItems(items: any[] = []): any[] {
+  return (items || []).filter(
+    (i) => (i?.fulfillment_status || i?.fulfillmentStatus) !== 'UNAVAILABLE',
+  );
+}
+
+export function buildItemsToPackSummary(ordersOrItems: any[], isOrders = true): string {
+  const items = isOrders
+    ? ordersOrItems.flatMap((o) => getActiveShipmentItems(o?.items || []))
+    : getActiveShipmentItems(ordersOrItems);
+  return items
+    .map(
+      (i: any) =>
+        `${i.quantity}x ${i.product?.name || i.manual_product_name || 'Item'}${
+          i.variation ? ` (${i.variation})` : ''
+        }${i.size ? ` (${i.size})` : ''}${i.color ? ` [${i.color}]` : ''}`,
+    )
+    .join(', ');
+}
+
+export function sanitizeShipmentPayloadActiveItems<T extends Record<string, any>>(shipment: T): T {
+  if (!shipment) return shipment;
+  const orderMap = new Map<number, any>();
+  if (shipment.order?.items) {
+    shipment.order.items = getActiveShipmentItems(shipment.order.items);
+    if (shipment.order.id) orderMap.set(shipment.order.id, shipment.order);
+  }
+  const links = shipment.shipment_orders || [];
+  for (const so of links) {
+    if (so?.order?.items) {
+      so.order.items = getActiveShipmentItems(so.order.items);
+      if (so.order.id) orderMap.set(so.order.id, so.order);
+    }
+  }
+  if (
+    typeof shipment.notes === 'string' &&
+    shipment.notes.includes('Item to pack:') &&
+    orderMap.size > 0
+  ) {
+    const activeSummary = buildItemsToPackSummary(Array.from(orderMap.values()), true);
+    const prefixIdx = shipment.notes.indexOf('Item to pack:');
+    const prefix = shipment.notes.slice(0, prefixIdx);
+    const afterPrefix = shipment.notes.slice(prefixIdx);
+    const shopeeMatch = afterPrefix.match(/(\s*\[Kirim via Shopee[^\]]*\])/);
+    const shopeeTag = shopeeMatch ? shopeeMatch[1] : '';
+    (shipment as any).notes = activeSummary
+      ? `${prefix}Item to pack: ${activeSummary}${shopeeTag}`
+      : `${prefix.trim()}`;
+  }
+  return shipment;
+}
+
 export async function ensurePurchasesForOrderHelper(prisma: PrismaService, order_id: number) {
   const order = await prisma.order.findUnique({
     where: { id: order_id },
@@ -319,17 +371,7 @@ export async function ensureShipmentForOrderHelper(prisma: PrismaService, order_
       ? order.customer.address.trim()
       : '-';
 
-  const itemsSummary =
-    order.items && order.items.length > 0
-      ? order.items
-          .map(
-            (i) =>
-              `${i.quantity}x ${i.product?.name || i.manual_product_name || 'Item'}${
-                i.variation ? ` (${i.variation})` : ''
-              }${i.size ? ` (${i.size})` : ''}${i.color ? ` [${i.color}]` : ''}`
-          )
-          .join(', ')
-      : '';
+  const itemsSummary = buildItemsToPackSummary(activeItems, false);
 
   const targetInitialStatus = isVerifiedFullPaid ? 'WAITING_PACKING' : 'WAITING_VERIFICATION';
 
@@ -362,15 +404,7 @@ export async function ensureShipmentForOrderHelper(prisma: PrismaService, order_
       }
       const ordersList = Array.from(uniqueOrdersMap.values());
 
-      const allItems = ordersList.flatMap((o: any) => o.items || []);
-      const fullItemsSummary = allItems
-        .map(
-          (i: any) =>
-            `${i.quantity}x ${i.product?.name || i.manual_product_name || 'Item'}${
-              i.variation ? ` (${i.variation})` : ''
-            }${i.size ? ` (${i.size})` : ''}${i.color ? ` [${i.color}]` : ''}`
-        )
-        .join(', ');
+      const fullItemsSummary = buildItemsToPackSummary(ordersList, true);
 
       const combinedShippingCost = ordersList.reduce(
         (sum: number, o: any) => sum + Number(o.customer_shipping || 0),

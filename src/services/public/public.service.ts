@@ -1,5 +1,6 @@
 import { Injectable, NotFoundException } from '@nestjs/common';
 import { PrismaService } from '../../config/prisma/prisma.service';
+import { InvoiceCalcService } from '../shared/invoice-calc.service';
 import {
   findPublicTargetOrder,
   buildTrackingTimelineResponse,
@@ -19,7 +20,10 @@ import {
 
 @Injectable()
 export class PublicService {
-  constructor(private prisma: PrismaService) {}
+  constructor(
+    private prisma: PrismaService,
+    private invoiceCalcService: InvoiceCalcService,
+  ) {}
 
   async getOverview() {
     return fetchPublicOverviewData(this.prisma);
@@ -119,7 +123,7 @@ export class PublicService {
   }
 
   async getPublicInvoice(invoiceNumber: string) {
-    return fetchPublicInvoiceData(this.prisma, invoiceNumber);
+    return fetchPublicInvoiceData(this.prisma, invoiceNumber, this.invoiceCalcService);
   }
 
   async submitPublicPaymentProof(invoiceNumber: string, body: any) {

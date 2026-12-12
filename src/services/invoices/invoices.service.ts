@@ -12,6 +12,7 @@ import {
   extractLegacyInvoiceIds,
 } from './helpers/invoice-validation.helper';
 import { ReminderService } from '../shared/reminder.service';
+import { enrichInvoiceWithCalculations } from '../shared/helpers/invoice-summary.helper';
 
 @Injectable()
 export class InvoicesService {
@@ -217,10 +218,11 @@ export class InvoicesService {
     const paymentMap = new Map<number, any>();
     [...data.payments, ...legacyPayments].forEach((payment) => paymentMap.set(payment.id, payment));
 
-    return {
+    const enrichedPayload = {
       ...data,
       payments: [...paymentMap.values()].sort((a, b) => b.payment_date.getTime() - a.payment_date.getTime()),
     };
+    return enrichInvoiceWithCalculations(this.prisma, enrichedPayload);
   }
 
   async create(body: any) {

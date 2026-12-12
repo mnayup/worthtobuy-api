@@ -371,7 +371,8 @@ export async function updateConsolidatedPurchaseHelper(
         order,
         row.order_item_id,
         fromStatus,
-        userId
+        userId,
+        deferredRefreshOrderIds,
       );
       continue;
     }
