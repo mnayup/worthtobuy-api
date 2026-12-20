@@ -45,7 +45,7 @@ export class ShipmentsService {
     const items = await this.prisma.order_item.findMany({ where: { order_id } });
     await this.prisma.$transaction(async (tx) => {
       for (const item of items) {
-        if (item.fulfillment_status === 'UNAVAILABLE') {
+        if (['UNAVAILABLE', 'KEPT'].includes(item.fulfillment_status)) {
           continue;
         }
         if (
@@ -89,15 +89,15 @@ export class ShipmentsService {
   }
 
   private readonly activeItemInclude = {
-    where: { fulfillment_status: { not: 'UNAVAILABLE' as const } },
+    where: { fulfillment_status: { notIn: ['UNAVAILABLE', 'KEPT'] as any } },
     include: { product: true },
   };
 
   private readonly activeShipmentWhere = {
     order: { deleted_at: null },
     OR: [
-      { order: { items: { some: { fulfillment_status: { not: 'UNAVAILABLE' as const } } } } },
-      { shipment_orders: { some: { order: { items: { some: { fulfillment_status: { not: 'UNAVAILABLE' as const } } } } } } },
+      { order: { items: { some: { fulfillment_status: { notIn: ['UNAVAILABLE', 'KEPT'] as any } } } } },
+      { shipment_orders: { some: { order: { items: { some: { fulfillment_status: { notIn: ['UNAVAILABLE', 'KEPT'] as any } } } } } } },
     ],
   };
 
@@ -154,13 +154,13 @@ export class ShipmentsService {
               { notes: { contains: search, mode: 'insensitive' } },
               {
                 order: {
-                  items: { some: { fulfillment_status: { not: 'UNAVAILABLE' as const }, product: { name: { contains: search, mode: 'insensitive' } } } },
+                  items: { some: { fulfillment_status: { notIn: ['UNAVAILABLE', 'KEPT'] as any }, product: { name: { contains: search, mode: 'insensitive' } } } },
                 },
               },
               {
                 order: {
                   items: {
-                    some: { fulfillment_status: { not: 'UNAVAILABLE' as const }, manual_product_name: { contains: search, mode: 'insensitive' } },
+                    some: { fulfillment_status: { notIn: ['UNAVAILABLE', 'KEPT'] as any }, manual_product_name: { contains: search, mode: 'insensitive' } },
                   },
                 },
               },
@@ -169,7 +169,7 @@ export class ShipmentsService {
                   some: {
                     order: {
                       items: {
-                        some: { fulfillment_status: { not: 'UNAVAILABLE' as const }, product: { name: { contains: search, mode: 'insensitive' } } },
+                        some: { fulfillment_status: { notIn: ['UNAVAILABLE', 'KEPT'] as any }, product: { name: { contains: search, mode: 'insensitive' } } },
                       },
                     },
                   },
@@ -180,7 +180,7 @@ export class ShipmentsService {
                   some: {
                     order: {
                       items: {
-                        some: { fulfillment_status: { not: 'UNAVAILABLE' as const }, manual_product_name: { contains: search, mode: 'insensitive' } },
+                        some: { fulfillment_status: { notIn: ['UNAVAILABLE', 'KEPT'] as any }, manual_product_name: { contains: search, mode: 'insensitive' } },
                       },
                     },
                   },

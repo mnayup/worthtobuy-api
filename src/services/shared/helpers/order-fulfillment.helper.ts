@@ -4,7 +4,7 @@ import { isOrderFullyPaid } from '../../shipments/helpers/shipment-sync.helper';
 
 export function getActiveShipmentItems(items: any[] = []): any[] {
   return (items || []).filter(
-    (i) => (i?.fulfillment_status || i?.fulfillmentStatus) !== 'UNAVAILABLE',
+    (i) => !['UNAVAILABLE', 'KEPT'].includes(i?.fulfillment_status || i?.fulfillmentStatus),
   );
 }
 
@@ -235,9 +235,12 @@ export async function ensureShipmentForOrderHelper(prisma: PrismaService, order_
   );
   if (activeItems.length === 0) return;
 
-  const allKept =
-    activeItems.length > 0 &&
-    activeItems.every((i) => i.fulfillment_status === 'KEPT' || Boolean(i.kept_until));
+  const packableItems = activeItems.filter(
+    (i) => i.fulfillment_status !== 'KEPT'
+  );
+  if (packableItems.length === 0) return;
+
+  const allKept = activeItems.every((i) => i.fulfillment_status === 'KEPT');
   if (allKept) return;
 
   const activeInvoiceLink = (order.invoice_links || []).find(
@@ -340,7 +343,11 @@ export async function ensureShipmentForOrderHelper(prisma: PrismaService, order_
     ...(order.shipment_orders || []).map((so: any) => so.shipment).filter(Boolean),
   ];
   if (existingShipments.length > 0) {
+    let hasOpenOrPackedShipment = false;
     for (const sh of existingShipments) {
+      if (['WAITING_VERIFICATION', 'WAITING_PACKING', 'PACKED', 'READY'].includes(sh.status)) {
+        hasOpenOrPackedShipment = true;
+      }
       if (!sh.packed_at && ['WAITING_VERIFICATION', 'WAITING_PACKING'].includes(sh.status)) {
         const desiredStatus = isVerifiedFullPaid ? 'WAITING_PACKING' : 'WAITING_VERIFICATION';
         if (sh.status !== desiredStatus) {
@@ -351,7 +358,12 @@ export async function ensureShipmentForOrderHelper(prisma: PrismaService, order_
         }
       }
     }
-    return;
+    const hasPendingUnshippedItems = packableItems.some(
+      (i) => !['SHIPPED', 'DELIVERED'].includes(i.fulfillment_status)
+    );
+    if (hasOpenOrPackedShipment || !hasPendingUnshippedItems) {
+      return;
+    }
   }
 
   // Only create/bundle into shipment if:
@@ -371,7 +383,13 @@ export async function ensureShipmentForOrderHelper(prisma: PrismaService, order_
       ? order.customer.address.trim()
       : '-';
 
-  const itemsSummary = buildItemsToPackSummary(activeItems, false);
+  const unshippedPackableItems = packableItems.filter(
+    (i) => !['SHIPPED', 'DELIVERED'].includes(i.fulfillment_status)
+  );
+  const itemsSummary = buildItemsToPackSummary(
+    unshippedPackableItems.length > 0 ? unshippedPackableItems : packableItems,
+    false,
+  );
 
   const targetInitialStatus = isVerifiedFullPaid ? 'WAITING_PACKING' : 'WAITING_VERIFICATION';
 

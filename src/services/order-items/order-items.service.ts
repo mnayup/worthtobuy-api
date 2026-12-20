@@ -22,14 +22,15 @@ export class OrderItemsService {
     const items = await this.prisma.order_item.findMany({ where: { order_id }, select: { fulfillment_status: true } });
     if (!items.length) return;
     const statuses = items.map(item => item.fulfillment_status);
+    const activeStatuses = statuses.filter(value => value !== 'UNAVAILABLE');
     let status: any = undefined;
-    if (statuses.every(value => value === 'DELIVERED')) status = 'COMPLETED';
-    else if (statuses.every(value => ['SHIPPED', 'DELIVERED'].includes(value))) status = 'SHIPPED';
-    else if (statuses.every(value => value === 'UNAVAILABLE')) status = 'UNAVAILABLE';
-    else if (statuses.some(value => value === 'KEPT')) status = 'PURCHASED';
-    else if (statuses.every(value => ['AVAILABLE', 'READY_TO_SHIP'].includes(value))) status = 'READY_TO_SHIP';
-    else if (statuses.some(value => value === 'AVAILABLE')) status = 'PURCHASED';
-    else if (statuses.some(value => value === 'SEARCHING')) status = 'SEARCHING';
+    if (activeStatuses.length === 0) status = 'UNAVAILABLE';
+    else if (activeStatuses.every(value => value === 'DELIVERED')) status = 'COMPLETED';
+    else if (activeStatuses.every(value => ['SHIPPED', 'DELIVERED'].includes(value))) status = 'SHIPPED';
+    else if (activeStatuses.some(value => value === 'KEPT')) status = 'PURCHASED';
+    else if (activeStatuses.every(value => ['AVAILABLE', 'READY_TO_SHIP'].includes(value))) status = 'READY_TO_SHIP';
+    else if (activeStatuses.some(value => value === 'AVAILABLE')) status = 'PURCHASED';
+    else if (activeStatuses.some(value => value === 'SEARCHING')) status = 'SEARCHING';
     if (status) {
       await this.prisma.order.update({ where: { id: order_id }, data: { status } });
       if (['PURCHASED', 'READY_TO_SHIP'].includes(status)) {
@@ -313,6 +314,7 @@ export class OrderItemsService {
         where: { id: it.id },
         data: {
           fulfillment_status: 'READY_TO_SHIP',
+          kept_until: null,
           status_updated_at: new Date(),
         },
       });
@@ -331,6 +333,7 @@ export class OrderItemsService {
 
     for (const orderId of affectedOrderIds) {
       await this.refreshOrderItemSummary(orderId);
+      await this.invoiceCalcService.refreshPaymentTarget({ order_id: orderId });
       await this.invoiceCalcService.ensureShipmentForOrder(orderId);
     }
 

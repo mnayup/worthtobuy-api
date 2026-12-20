@@ -131,6 +131,6 @@ export class PublicService {
   }
 
   async updatePublicShippingMethod(invoiceNumber: string, body: any) {
-    return updatePublicShippingMethod(this.prisma, invoiceNumber, body);
+    return updatePublicShippingMethod(this.prisma, invoiceNumber, body, this.invoiceCalcService);
   }
 }

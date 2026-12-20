@@ -336,7 +336,8 @@ export async function createPublicPaymentProof(
 export async function updatePublicShippingMethod(
   prisma: PrismaService,
   invoiceNumber: string,
-  body: any
+  body: any,
+  invoiceCalcService?: InvoiceCalcService,
 ) {
   if (!invoiceNumber || !invoiceNumber.trim()) {
     throw new BadRequestException('Nomor invoice diperlukan.');
@@ -361,6 +362,11 @@ export async function updatePublicShippingMethod(
     invoice,
     body
   );
+
+  if (invoiceCalcService) {
+    await invoiceCalcService.refreshInvoicePayment(invoice.id);
+    await applyPublicShippingAndStoragePreferences(prisma, invoice, body);
+  }
 
   return {
     success: true,

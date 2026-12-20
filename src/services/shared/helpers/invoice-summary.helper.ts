@@ -96,16 +96,28 @@ export async function recalculateOrderTotalsForActiveItems(
   const isAuto = isAutoFeeMode(order.service_fee_mode);
   const rules = isReseller ? rulesBundle.reseller : rulesBundle.customer;
 
-  const nextServiceFee = isAuto
-    ? calculateItemsServiceFeeFromRules(order.items || [], rules).fee
-    : Number(order.service_fee || 0);
+  const orderUnavailable = isOrderAllUnavailable(order);
+  const items = order.items || [];
+  let nextServiceFee: number;
+  if (isAuto) {
+    nextServiceFee = calculateItemsServiceFeeFromRules(items, rules).fee;
+  } else {
+    const allocatedManualFees = allocateOrderItemJastipFees(
+      items,
+      Number(order.service_fee || 0),
+      rules,
+      orderUnavailable,
+      false,
+    );
+    nextServiceFee = allocatedManualFees.reduce((s, f) => s + f, 0);
+  }
 
   const recalculated = calculateOrderTotals(
     {
       ...order,
       service_fee: nextServiceFee,
     },
-    order.items || [],
+    items,
   );
 
   const curSub = Number(order.product_subtotal_idr || 0);
@@ -184,6 +196,13 @@ export async function enrichInvoiceWithCalculations<T extends Record<string, any
   if (!invoice) return invoice;
   const rulesBundle = rulesCache || (await loadFeeRulesBundle(prisma));
 
+  const hasPaidUnavailRefund = (invoice.refunds || []).some(
+    (r: any) =>
+      !r.deleted_at &&
+      r.status === 'PAID' &&
+      String(r.source || '').toUpperCase() === 'UNAVAILABLE_ITEM',
+  );
+
   let totalServiceFee = 0;
   let totalShipping = 0;
   let totalDiscount = 0;
@@ -255,7 +274,9 @@ export async function enrichInvoiceWithCalculations<T extends Record<string, any
     order.calculated_additional_fees = orderAdditionalFees;
     order.calculated_discount = orderDiscount;
 
-    totalServiceFee += isAuto ? orderActiveServiceFee : rawOrderServiceFee;
+    totalServiceFee += hasPaidUnavailRefund
+      ? (isAuto ? orderActiveServiceFee : rawOrderServiceFee)
+      : orderActiveServiceFee;
     totalShipping += orderShipping;
     totalDiscount += orderDiscount;
 

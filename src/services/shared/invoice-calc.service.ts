@@ -594,7 +594,7 @@ export class InvoiceCalcService {
         );
       const allKept =
         activeItems.length > 0 &&
-        activeItems.every((it) => it.fulfillment_status === 'KEPT' || Boolean(it.kept_until));
+        activeItems.every((it) => it.fulfillment_status === 'KEPT');
 
       if (!allKept && (isOrderVerifiedFullPaid || isOrderUploadedFullPaid)) {
         shouldEnsureShipment = true;
